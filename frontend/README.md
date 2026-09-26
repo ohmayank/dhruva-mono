@@ -15,3 +15,12 @@ Try `/app#changes`: pause the station link, request a schedule as Researcher, sw
 To use the existing local backend instead, set `VITE_DATA_MODE=live` and configure the simulator and patch-service proxy targets in `.env`. This mode needs the local services; the default Vercel demo does not.
 
 Workload cards also offer inline requests for calibration frequency, quality review level, and archive retention. These additional capabilities are browser simulations only. Their requests appear in the overview for approval and use independent station connections; the live backend remains limited to the aggregation schedule capability.
+
+## Frontend checks
+
+Use Node 22 and run `npm ci` in this directory. Run `npm run check` to check
+formatting, type-aware ESLint rules, service tests, strict TypeScript types
+and the production build. Run `npm run format` to apply Prettier.
+
+The shared data types live in `src/services/types.ts`. Update the runtime
+checks in `src/services/validation.ts` when an API response changes.

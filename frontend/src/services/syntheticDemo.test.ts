@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { advanceDemo, reconcileNow, requestSummary, resetSyntheticDemo, reviewRequest, setDemoLink, requestWorkloadChange } from './syntheticDemo.js';
+import {
+  advanceDemo,
+  reconcileNow,
+  requestSummary,
+  resetSyntheticDemo,
+  reviewRequest,
+  setDemoLink,
+  requestWorkloadChange,
+} from './syntheticDemo';
 
-test('reconcile now enforces role and approval before changing state', (context) => {
+await test('reconcile now enforces role and approval before changing state', (context) => {
   context.mock.method(Date, 'now', () => 1800000000000);
   resetSyntheticDemo();
   const pending = requestSummary(6, 'researcher');
@@ -14,7 +22,7 @@ test('reconcile now enforces role and approval before changing state', (context)
   assert.throws(() => reconcileNow(pending.request_id, 'approver'), /Only an approved/);
 });
 
-test('urgent reconciliation waits through outage and confirms the exact approved revision', (context) => {
+await test('urgent reconciliation waits through outage and confirms the exact approved revision', (context) => {
   let now = 1800000000000;
   context.mock.method(Date, 'now', () => now);
   resetSyntheticDemo();
@@ -41,7 +49,7 @@ test('urgent reconciliation waits through outage and confirms the exact approved
   assert.throws(() => reconcileNow(request.request_id, 'approver'), /Only an approved/);
 });
 
-test('urgent requests preserve approval order even when submission order differs', (context) => {
+await test('urgent requests preserve approval order even when submission order differs', (context) => {
   let now = 1800000000000;
   context.mock.method(Date, 'now', () => now);
   resetSyntheticDemo();
@@ -67,7 +75,7 @@ test('urgent requests preserve approval order even when submission order differs
   assert.equal(state.workload.applied_schedule, state.workload.desired_schedule);
 });
 
-test('normal reconciliation retains its polling delay', (context) => {
+await test('normal reconciliation retains its polling delay', (context) => {
   let now = 1800000000000;
   context.mock.method(Date, 'now', () => now);
   resetSyntheticDemo();
@@ -81,12 +89,18 @@ test('normal reconciliation retains its polling delay', (context) => {
   assert.equal(advanceDemo().requests[0].status, 'confirmed');
 });
 
-test('bounded workload settings require review and remain isolated across stations', (context) => {
+await test('bounded workload settings require review and remain isolated across stations', (context) => {
   let now = 1800000000000;
   context.mock.method(Date, 'now', () => now);
   resetSyntheticDemo();
-  assert.throws(() => requestWorkloadChange('bharati/archive-maintenance', 'forever', 'researcher'), /allowed/);
-  assert.throws(() => requestWorkloadChange('maitri/instrument-calibration', 'Daily', 'approver'), /researchers/);
+  assert.throws(
+    () => requestWorkloadChange('bharati/archive-maintenance', 'forever', 'researcher'),
+    /allowed/,
+  );
+  assert.throws(
+    () => requestWorkloadChange('maitri/instrument-calibration', 'Daily', 'approver'),
+    /researchers/,
+  );
   assert.throws(() => requestWorkloadChange('maitri/arbitrary', 'Daily', 'researcher'), /allowed/);
   setDemoLink(false, 'Maitri');
   const calibration = requestWorkloadChange('maitri/instrument-calibration', 'Daily', 'researcher');
