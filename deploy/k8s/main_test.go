@@ -27,7 +27,13 @@ func TestApprovedScheduleChangeCommitsOnlyTheAllowListedPatch(t *testing.T) {
 	if _, err := repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{remote}}); err != nil {
 		t.Fatal(err)
 	}
-	server := &server{approvalToken: "approved", worktree: worktree, pushRemote: "origin", statePath: filepath.Join(t.TempDir(), "state.json"), state: gatewayState{LinkUp: true}}
+	server := &server{approvalToken: "approved", worktree: worktree, pushRemote: "origin", statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := server.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.core.SetLink(true); err != nil {
+		t.Fatal(err)
+	}
 
 	request := scheduleRequest{
 		RequestID:  "sih-42",
@@ -102,7 +108,13 @@ func newBareRemote(t *testing.T) string {
 
 func TestLocalDemoControlUsesStationDeliveryAndStaysLoopbackOnly(t *testing.T) {
 	worktree := newDesiredStateRepository(t, twelveHourly)
-	service := &server{worktree: worktree, statePath: filepath.Join(t.TempDir(), "state.json"), state: gatewayState{LinkUp: true}, demoControls: true}
+	service := &server{worktree: worktree, statePath: filepath.Join(t.TempDir(), "state.json"), demoControls: true}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.core.SetLink(true); err != nil {
+		t.Fatal(err)
+	}
 	request := httptest.NewRequest(http.MethodPost, "/v1/demo/summary-frequency", strings.NewReader(`{"hours":6}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.RemoteAddr = "192.0.2.4:4000"
@@ -145,6 +157,9 @@ func TestLocalDemoControlUsesStationDeliveryAndStaysLoopbackOnly(t *testing.T) {
 func TestApprovedScheduleChangeRejectsUnauthorizedAndUnsupportedRequests(t *testing.T) {
 	worktree := newDesiredStateRepository(t, twelveHourly)
 	server := &server{approvalToken: "approved", worktree: worktree, statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := server.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := scheduleRequest{RequestID: "sih-43", Station: maitri, Schedule: sixHourly, ApprovedBy: "operator@example.invalid"}
 
 	if got := doRequest(t, server, "wrong", request).Code; got != http.StatusUnauthorized {
@@ -166,6 +181,9 @@ func TestApprovedScheduleChangeRejectsUnauthorizedAndUnsupportedRequests(t *test
 func TestChangeRequestLifecycleCreatesOnlyAnApprovedPatch(t *testing.T) {
 	worktree := newDesiredStateRepository(t, twelveHourly)
 	service := &server{approvalToken: "approved", worktree: worktree, statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := changeRequest{
 		RequestID: "demo-approval-1", Station: maitri, Workload: "observation-aggregate",
 		Capability: "aggregation-schedule", Schedule: sixHourly,
@@ -221,6 +239,9 @@ func TestChangeRequestLifecycleCreatesOnlyAnApprovedPatch(t *testing.T) {
 
 func TestChangeRequestRejectsUnauthorizedCapabilityAndRecordsRejection(t *testing.T) {
 	service := &server{approvalToken: "approved", worktree: newDesiredStateRepository(t, twelveHourly), statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := changeRequest{RequestID: "demo-reject-1", Station: maitri, Workload: "observation-aggregate", Capability: "aggregation-schedule", Schedule: sixHourly, RequestedBy: "researcher@maitri.example", Role: "researcher"}
 	if got := doChangeRequest(t, service, http.MethodPost, "/v1/change-requests", "", request).Code; got != http.StatusCreated {
 		t.Fatalf("create: %d", got)
@@ -249,6 +270,9 @@ func TestChangeRequestTransitionsToDeliveredWhenTheLinkReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := &server{approvalToken: "approved", worktree: worktree, pushRemote: "station", statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := changeRequest{RequestID: "demo-link-1", Station: maitri, Workload: "observation-aggregate", Capability: "aggregation-schedule", Schedule: sixHourly, RequestedBy: "researcher@maitri.example", Role: "researcher"}
 	if got := doChangeRequest(t, service, http.MethodPost, "/v1/change-requests", "", request).Code; got != http.StatusCreated {
 		t.Fatalf("create: %d", got)
@@ -288,6 +312,9 @@ func TestChangeRequestTransitionsToDeliveredWhenTheLinkReturns(t *testing.T) {
 func TestConcurrentApprovedRequestsCreateOneRevision(t *testing.T) {
 	worktree := newDesiredStateRepository(t, twelveHourly)
 	server := &server{approvalToken: "approved", worktree: worktree, statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := server.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := scheduleRequest{RequestID: "sih-44", Station: maitri, Schedule: sixHourly, ApprovedBy: "operator@example.invalid"}
 
 	const requests = 8
@@ -405,12 +432,15 @@ func TestGatewayHoldsReleasesAndRecoversAfterRestart(t *testing.T) {
 	}
 	statePath := filepath.Join(t.TempDir(), "gateway.json")
 	service := &server{approvalToken: "approved", worktree: worktree, pushRemote: "station", statePath: statePath}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := scheduleRequest{RequestID: "outage-1", Station: maitri, Schedule: sixHourly, ApprovedBy: "operator"}
 	if got := doRequest(t, service, "approved", request).Code; got != http.StatusCreated {
 		t.Fatalf("approval: %d", got)
 	}
-	if service.state.Pending == "" || service.state.Delivered != "" {
-		t.Fatalf("outage state: %+v", service.state)
+	if service.core.Snapshot().Pending == "" || service.core.Snapshot().Delivered != "" {
+		t.Fatalf("outage state: %+v", service.core.Snapshot())
 	}
 	remoteRepo, err := git.PlainOpen(remote)
 	if err != nil {
@@ -423,7 +453,7 @@ func TestGatewayHoldsReleasesAndRecoversAfterRestart(t *testing.T) {
 	if err := restarted.loadState(); err != nil {
 		t.Fatal(err)
 	}
-	if restarted.state.Pending != service.state.Pending {
+	if restarted.core.Snapshot().Pending != service.core.Snapshot().Pending {
 		t.Fatal("pending revision lost on restart")
 	}
 	body := bytes.NewBufferString(`{"up":true}`)
@@ -434,44 +464,54 @@ func TestGatewayHoldsReleasesAndRecoversAfterRestart(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("restore: %d %s", response.Code, response.Body.String())
 	}
-	if restarted.state.Pending != "" || restarted.state.Delivered == "" {
-		t.Fatalf("delivery state: %+v", restarted.state)
+	if restarted.core.Snapshot().Pending != "" || restarted.core.Snapshot().Delivered == "" {
+		t.Fatalf("delivery state: %+v", restarted.core.Snapshot())
 	}
 	remoteHead, err := remoteRepo.Reference("refs/heads/master", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if remoteHead.Hash().String() != restarted.state.Delivered {
+	if remoteHead.Hash().String() != restarted.core.Snapshot().Delivered {
 		t.Fatal("remote revision mismatch")
 	}
 	duplicate := doRequest(t, restarted, "approved", request)
 	if duplicate.Code != http.StatusOK {
 		t.Fatalf("duplicate: %d", duplicate.Code)
 	}
-	restarted.deliverLocked()
-	if restarted.state.Attempts != 1 {
-		t.Fatalf("duplicate delivered twice: %+v", restarted.state)
+	if err := restarted.core.Retry(); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.core.Snapshot().Attempts != 1 {
+		t.Fatalf("duplicate delivered twice: %+v", restarted.core.Snapshot())
 	}
 }
 
 func TestGatewayRetainsFailedDeliveryForRetry(t *testing.T) {
 	worktree := newDesiredStateRepository(t, twelveHourly)
 	statePath := filepath.Join(t.TempDir(), "gateway.json")
-	service := &server{approvalToken: "approved", worktree: worktree, pushRemote: "missing", statePath: statePath, state: gatewayState{LinkUp: true}}
+	service := &server{approvalToken: "approved", worktree: worktree, pushRemote: "missing", statePath: statePath}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.core.SetLink(true); err != nil {
+		t.Fatal(err)
+	}
 	request := scheduleRequest{RequestID: "retry-1", Station: maitri, Schedule: sixHourly, ApprovedBy: "operator"}
 	if got := doRequest(t, service, "approved", request).Code; got != http.StatusCreated {
 		t.Fatalf("approval: %d", got)
 	}
-	if service.state.Pending == "" || service.state.Attempts != 1 || service.state.LastError == "" {
-		t.Fatalf("retry state: %+v", service.state)
+	if service.core.Snapshot().Pending == "" || service.core.Snapshot().Attempts != 1 || service.core.Snapshot().LastError == "" {
+		t.Fatalf("retry state: %+v", service.core.Snapshot())
 	}
 	restarted := &server{worktree: worktree, pushRemote: "missing", statePath: statePath}
 	if err := restarted.loadState(); err != nil {
 		t.Fatal(err)
 	}
-	restarted.deliverLocked()
-	if restarted.state.Attempts != 2 || restarted.state.Pending == "" {
-		t.Fatalf("retry after restart: %+v", restarted.state)
+	if err := restarted.core.Retry(); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.core.Snapshot().Attempts != 2 || restarted.core.Snapshot().Pending == "" {
+		t.Fatalf("retry after restart: %+v", restarted.core.Snapshot())
 	}
 }
 
@@ -500,10 +540,16 @@ func TestMaitriPolicyRequiresTheDedicatedFluxIdentity(t *testing.T) {
 }
 
 func TestDashboardReadShowsLifecycleWithoutApprovalToken(t *testing.T) {
-	service := &server{approvalToken: "secret", state: gatewayState{
-		LinkUp: false, Pending: "abc123", Attempts: 2,
-		Requests: map[string]requestRecord{"one": {changeRequest: changeRequest{RequestID: "one"}, Status: "awaiting-sync"}},
-	}}
+	service := &server{approvalToken: "secret", statePath: filepath.Join(t.TempDir(), "state.json")}
+	// Read the flat gateway format written before the module extraction.
+	data := []byte(`{"link_up":false,"pending":"abc123","attempts":2,
+ "requests":{"one":{"request_id":"one","status":"awaiting-sync","revision":"abc123"}}}`)
+	if err := os.WriteFile(service.statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	response := httptest.NewRecorder()
 	service.getDashboard(response, httptest.NewRequest(http.MethodGet, "/v1/dashboard", nil))
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"pending_revision":"abc123"`) || !strings.Contains(response.Body.String(), `"request_id":"one"`) {
@@ -519,6 +565,9 @@ func TestDashboardReadShowsLifecycleWithoutApprovalToken(t *testing.T) {
 func TestApprovedChangeCanRestoreTwelveHourlySchedule(t *testing.T) {
 	worktree := newDesiredStateRepository(t, sixHourly)
 	service := &server{approvalToken: "approved", worktree: worktree, statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := changeRequest{
 		RequestID: "restore-12h", Station: maitri, Workload: "observation-aggregate",
 		Capability: "aggregation-schedule", Schedule: twelveHourly,
@@ -559,6 +608,9 @@ func TestTwelveHourlyChangeFollowsApprovalDeliveryAndConfirmation(t *testing.T) 
 		t.Fatal(err)
 	}
 	service := &server{approvalToken: "approved", worktree: worktree, pushRemote: "station", statePath: filepath.Join(t.TempDir(), "state.json")}
+	if err := service.loadState(); err != nil {
+		t.Fatal(err)
+	}
 	request := changeRequest{RequestID: "restore-after-outage", Station: maitri, Workload: "observation-aggregate", Capability: "aggregation-schedule", Schedule: twelveHourly, RequestedBy: "researcher@maitri.example", Role: "researcher"}
 	created := doChangeRequest(t, service, http.MethodPost, "/v1/change-requests", "", request)
 	if created.Code != http.StatusCreated {
@@ -572,7 +624,7 @@ func TestTwelveHourlyChangeFollowsApprovalDeliveryAndConfirmation(t *testing.T) 
 	if approved.Code != http.StatusOK || record.Status != "awaiting-sync" || record.Revision == "" {
 		t.Fatalf("approved: %d %+v", approved.Code, record)
 	}
-	if service.state.Pending != record.Revision {
+	if service.core.Snapshot().Pending != record.Revision {
 		t.Fatal("revision was not held while link was down")
 	}
 
@@ -580,8 +632,8 @@ func TestTwelveHourlyChangeFollowsApprovalDeliveryAndConfirmation(t *testing.T) 
 	link.Header.Set(approvalHeader, "approved")
 	restored := httptest.NewRecorder()
 	service.setLink(restored, link)
-	if restored.Code != http.StatusOK || service.state.Delivered != record.Revision {
-		t.Fatalf("delivery: %d %+v", restored.Code, service.state)
+	if restored.Code != http.StatusOK || service.core.Snapshot().Delivered != record.Revision {
+		t.Fatalf("delivery: %d %+v", restored.Code, service.core.Snapshot())
 	}
 	confirmed := doJSON(t, service, http.MethodPost, "/v1/change-requests/restore-after-outage/outcome", "approved", map[string]string{"status": "confirmed", "revision": record.Revision, "reporter": "station-flux-observer"})
 	if err := json.Unmarshal(confirmed.Body.Bytes(), &record); err != nil {
@@ -601,5 +653,43 @@ func TestTwelveHourlyChangeFollowsApprovalDeliveryAndConfirmation(t *testing.T) 
 	}
 	if stationHead.Hash().String() != record.Revision {
 		t.Fatalf("station revision = %s, want %s", stationHead.Hash(), record.Revision)
+	}
+}
+
+func TestOfflineApprovalCannotReplacePendingRevision(t *testing.T) {
+	s := &server{worktree: newDesiredStateRepository(t, twelveHourly), statePath: filepath.Join(t.TempDir(), "state.json"), approvalToken: "approved"}
+	if err := s.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	for i, schedule := range []string{sixHourly, twelveHourly} {
+		id := []string{"first", "second"}[i]
+		req := changeRequest{RequestID: id, Station: maitri, Workload: "observation-aggregate", Capability: "aggregation-schedule", Schedule: schedule, RequestedBy: "researcher@maitri.example", Role: "researcher"}
+		if _, _, err := s.core.Submit(req); err != nil {
+			t.Fatal(err)
+		}
+		response := doJSON(t, s, http.MethodPost, "/v1/change-requests/"+id+"/approve", "approved", map[string]string{"approved_by": "lead"})
+		if response.Code != []int{http.StatusOK, http.StatusConflict}[i] {
+			t.Fatal(response.Body.String())
+		}
+	}
+	state := s.core.Snapshot()
+	patch, err := os.ReadFile(filepath.Join(s.worktree, schedulePatchPath))
+	if err != nil || string(patch) != schedulePatch(sixHourly) || state.Pending == "" || state.Pending != state.Requests["first"].Revision || state.Requests["second"].Status != "pending-approval" {
+		t.Fatalf("pending change overwritten: %+v, %v", state, err)
+	}
+}
+
+func TestUnchangedScheduleDoesNotPublishInitialCommit(t *testing.T) {
+	s := &server{worktree: newDesiredStateRepository(t, twelveHourly), statePath: filepath.Join(t.TempDir(), "state.json"), approvalToken: "approved"}
+	if err := s.loadState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.core.SetLink(true); err != nil {
+		t.Fatal(err)
+	}
+	res := doRequest(t, s, "approved", scheduleRequest{RequestID: "noop", Station: maitri, Schedule: twelveHourly, ApprovedBy: "lead"})
+	state := s.core.Snapshot()
+	if res.Code != http.StatusOK || state.Attempts != 0 || state.Delivered != "" || state.Pending != "" {
+		t.Fatalf("unexpected delivery: %s %+v", res.Body.String(), state)
 	}
 }

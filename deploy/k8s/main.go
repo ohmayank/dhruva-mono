@@ -12,9 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/dhruva-mono/engine"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -66,39 +66,22 @@ type changeRequest struct {
 
 type requestRecord struct {
 	changeRequest
-	Status     string       `json:"status"`
-	Reason     string       `json:"reason,omitempty"`
-	ApprovedBy string       `json:"approved_by,omitempty"`
-	Revision   string       `json:"revision,omitempty"`
-	Audit      []auditEvent `json:"audit"`
+	engine.Progress
 }
+type gatewayState = engine.State[requestRecord]
+type changeRecord = engine.Record[changeRequest]
 
-type auditEvent struct {
-	At       time.Time `json:"at"`
-	Status   string    `json:"status"`
-	Actor    string    `json:"actor"`
-	Reason   string    `json:"reason,omitempty"`
-	Revision string    `json:"revision,omitempty"`
-}
-
-type gatewayState struct {
-	LinkUp        bool                     `json:"link_up"`
-	LinkChangedAt time.Time                `json:"link_changed_at,omitempty"`
-	Pending       string                   `json:"pending,omitempty"`
-	Delivered     string                   `json:"delivered,omitempty"`
-	Attempts      int                      `json:"attempts"`
-	LastError     string                   `json:"last_error,omitempty"`
-	Requests      map[string]requestRecord `json:"requests,omitempty"`
-}
+func (c changeRequest) ID() string          { return c.RequestID }
+func (c changeRequest) Actor() string       { return c.RequestedBy }
+func external(r changeRecord) requestRecord { return requestRecord{r.Change, r.Progress} }
 
 type server struct {
 	statePath     string
-	state         gatewayState
+	core          *engine.Engine[changeRequest]
 	approvalToken string
 	worktree      string
 	pushRemote    string
 	demoControls  bool
-	mu            sync.Mutex
 }
 
 func main() {
@@ -171,77 +154,48 @@ func (s *server) setDemoSummaryFrequency(w http.ResponseWriter, r *http.Request)
 		schedule = twelveHourly
 	}
 	id := fmt.Sprintf("console-%d", time.Now().UTC().UnixNano())
-	record := requestRecord{changeRequest: changeRequest{RequestID: id, Station: maitri, Workload: "observation-aggregate", Capability: "aggregation-schedule", Schedule: schedule, RequestedBy: "local-demo-console"}, Status: "awaiting-sync", ApprovedBy: "local-demo-console"}
-	record.addAudit("awaiting-sync", "local-demo-console", "summary frequency changed in local demo", "")
-	s.mu.Lock()
-	if s.state.Requests == nil {
-		s.state.Requests = make(map[string]requestRecord)
-	}
-	s.state.Requests[id] = record
-	err = s.saveState()
-	s.mu.Unlock()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	revision, _, err := s.commitScheduleChange(scheduleRequest{RequestID: id, Station: maitri, Schedule: schedule, ApprovedBy: "local-demo-console"})
-	s.mu.Lock()
-	record = s.state.Requests[id]
-	if err != nil {
-		record.Status, record.Reason = "failed", err.Error()
-		record.addAudit("failed", "local-demo-console", err.Error(), "")
-	} else {
-		record.Revision = revision
-		if s.state.Delivered == revision {
-			record.Status = "delivered"
-		}
-		record.addAudit(record.Status, "local-demo-console", "change sent through station delivery", revision)
-	}
-	s.state.Requests[id] = record
-	saveErr := s.saveState()
-	s.mu.Unlock()
-	if saveErr != nil {
-		http.Error(w, saveErr.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err != nil {
-		writeRequestJSON(w, http.StatusConflict, record)
-		return
-	}
-	writeRequestJSON(w, http.StatusOK, record)
+
+	request := changeRequest{RequestID: id, Station: maitri, Workload: "observation-aggregate", Capability: "aggregation-schedule", Schedule: schedule, RequestedBy: "local-demo-console"}
+	record, _, err := s.core.ApplyApproved(request, request.RequestedBy)
+	respond(w, http.StatusOK, record, err)
 }
 
+func respond(w http.ResponseWriter, status int, r changeRecord, err error) {
+	if err != nil {
+		switch {
+		case errors.Is(err, engine.ErrNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, engine.ErrInvalid):
+			status = http.StatusUnprocessableEntity
+		case errors.Is(err, engine.ErrConflict):
+			status = http.StatusConflict
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		r.Reason = err.Error()
+		if r.Status == "" {
+			r.Status = "rejected"
+		}
+	}
+	writeRequestJSON(w, status, external(r))
+}
 func (s *server) createChangeRequest(w http.ResponseWriter, r *http.Request) {
 	var request changeRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)).Decode(&request); err != nil {
-		writeRequestJSON(w, http.StatusBadRequest, requestRecord{Status: "rejected", Reason: "invalid request"})
-		return
-	}
-	if err := validateChangeRequest(request); err != nil {
-		writeRequestJSON(w, http.StatusUnprocessableEntity, requestRecord{changeRequest: request, Status: "rejected", Reason: err.Error()})
+		writeRequestJSON(w, http.StatusBadRequest, requestRecord{Progress: engine.Progress{Status: "rejected", Reason: "invalid request"}})
 		return
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state.Requests == nil {
-		s.state.Requests = make(map[string]requestRecord)
+	record, created, err := s.core.Submit(request)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
 	}
-	if existing, found := s.state.Requests[request.RequestID]; found {
-		writeRequestJSON(w, http.StatusOK, existing)
-		return
-	}
-	record := requestRecord{changeRequest: request, Status: "pending-approval"}
-	record.addAudit("pending-approval", request.RequestedBy, "request accepted", "")
-	s.state.Requests[request.RequestID] = record
-	if err := s.saveState(); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeRequestJSON(w, http.StatusCreated, record)
+	respond(w, status, record, err)
 }
 
-func validateChangeRequest(request changeRequest) error {
+func (gitAdapter) Validate(request changeRequest) error {
 	if strings.TrimSpace(request.RequestID) == "" || strings.TrimSpace(request.RequestedBy) == "" {
 		return errors.New("request_id and requested_by are required")
 	}
@@ -264,29 +218,27 @@ func (s *server) getChangeRequest(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.mu.Lock()
-	record, found := s.state.Requests[id]
-	s.mu.Unlock()
+
+	record, found := s.core.Snapshot().Requests[id]
 	if !found {
 		http.NotFound(w, r)
 		return
 	}
-	writeRequestJSON(w, http.StatusOK, record)
+	writeRequestJSON(w, http.StatusOK, external(record))
 }
 
 func (s *server) listChangeRequests(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	records := make([]requestRecord, 0, len(s.state.Requests))
-	for _, record := range s.state.Requests {
-		records = append(records, record)
+
+	records := make([]requestRecord, 0)
+	for _, r := range s.core.Snapshot().Requests {
+		records = append(records, external(r))
 	}
-	s.mu.Unlock()
 	writeRequestJSON(w, http.StatusOK, records)
 }
 
 func (s *server) decideChangeRequest(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(r) {
-		writeRequestJSON(w, http.StatusUnauthorized, requestRecord{Status: "rejected", Reason: "missing or invalid approval"})
+		writeRequestJSON(w, http.StatusUnauthorized, requestRecord{Progress: engine.Progress{Status: "rejected", Reason: "missing or invalid approval"}})
 		return
 	}
 	id, action := requestPath(r.URL.Path)
@@ -294,100 +246,14 @@ func (s *server) decideChangeRequest(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	var decision struct {
-		ApprovedBy string `json:"approved_by"`
-		Reason     string `json:"reason"`
-		Status     string `json:"status"`
-		Revision   string `json:"revision"`
-		Reporter   string `json:"reporter"`
-	}
+	var decision engine.Decision
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&decision); err != nil {
 		http.Error(w, "invalid decision", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	record, found := s.state.Requests[id]
-	s.mu.Unlock()
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	if record.Status != "pending-approval" {
-		if action != "outcome" {
-			writeRequestJSON(w, http.StatusOK, record)
-			return
-		}
-	}
-	if action == "outcome" {
-		if record.Status != "delivered" && record.Status != "confirmed" && record.Status != "failed" {
-			writeRequestJSON(w, http.StatusConflict, requestRecord{changeRequest: record.changeRequest, Status: record.Status, Reason: "station outcome is accepted only after delivery"})
-			return
-		}
-		if (decision.Status != "confirmed" && decision.Status != "failed") || decision.Revision != record.Revision || strings.TrimSpace(decision.Reporter) == "" {
-			writeRequestJSON(w, http.StatusUnprocessableEntity, requestRecord{changeRequest: record.changeRequest, Status: record.Status, Reason: "outcome must identify its reporter, matching revision, and confirmed or failed status"})
-			return
-		}
-		if decision.Status == "failed" && strings.TrimSpace(decision.Reason) == "" {
-			writeRequestJSON(w, http.StatusUnprocessableEntity, requestRecord{changeRequest: record.changeRequest, Status: record.Status, Reason: "failed outcome requires a reason"})
-			return
-		}
-		record.Status, record.Reason = decision.Status, decision.Reason
-		record.addAudit(decision.Status, decision.Reporter, decision.Reason, decision.Revision)
-		s.saveRequestRecord(record)
-		writeRequestJSON(w, http.StatusOK, record)
-		return
-	}
-	if action == "reject" {
-		if strings.TrimSpace(decision.Reason) == "" {
-			writeRequestJSON(w, http.StatusUnprocessableEntity, requestRecord{changeRequest: record.changeRequest, Status: "rejected", Reason: "rejection reason is required"})
-			return
-		}
-		record.Status, record.Reason = "rejected", decision.Reason
-		record.addAudit("rejected", "approver", decision.Reason, "")
-		s.saveRequestRecord(record)
-		writeRequestJSON(w, http.StatusOK, record)
-		return
-	}
-	if strings.TrimSpace(decision.ApprovedBy) == "" {
-		writeRequestJSON(w, http.StatusUnprocessableEntity, requestRecord{changeRequest: record.changeRequest, Status: "rejected", Reason: "approved_by is required"})
-		return
-	}
-	revision, alreadyGenerated, err := s.commitScheduleChange(scheduleRequest{RequestID: record.RequestID, Station: record.Station, Schedule: record.Schedule, ApprovedBy: decision.ApprovedBy})
-	if err != nil {
-		record.Status, record.Reason = "rejected", err.Error()
-		record.addAudit("rejected", decision.ApprovedBy, err.Error(), "")
-		s.saveRequestRecord(record)
-		writeRequestJSON(w, http.StatusConflict, record)
-		return
-	}
-	record.ApprovedBy, record.Revision, record.Status = decision.ApprovedBy, revision, "awaiting-sync"
-	if alreadyGenerated {
-		record.Status = "already-generated"
-	}
-	s.mu.Lock()
-	if s.state.Delivered == revision {
-		record.Status = "delivered"
-	}
-	s.mu.Unlock()
-	record.addAudit(record.Status, decision.ApprovedBy, "approval generated controlled Git revision", revision)
-	s.saveRequestRecord(record)
-	writeRequestJSON(w, http.StatusOK, record)
-}
 
-func (record *requestRecord) addAudit(status, actor, reason, revision string) {
-	record.Audit = append(record.Audit, auditEvent{At: time.Now().UTC(), Status: status, Actor: actor, Reason: reason, Revision: revision})
-}
-
-func (s *server) saveRequestRecord(record requestRecord) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state.Requests == nil {
-		s.state.Requests = make(map[string]requestRecord)
-	}
-	s.state.Requests[record.RequestID] = record
-	if err := s.saveState(); err != nil {
-		log.Printf("save request record: %v", err)
-	}
+	record, err := s.core.Decide(id, action, decision)
+	respond(w, http.StatusOK, record, err)
 }
 
 func requestPath(path string) (id, action string) {
@@ -421,7 +287,12 @@ func (s *server) createScheduleChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	revision, alreadyGenerated, err := s.commitScheduleChange(request)
+	record, alreadyGenerated, err := s.core.ApplyApproved(changeRequest{RequestID: request.RequestID, Station: request.Station, Schedule: request.Schedule, Workload: "observation-aggregate", Capability: "aggregation-schedule", RequestedBy: request.ApprovedBy}, request.ApprovedBy)
+	revision := record.Revision
+	if errors.Is(err, engine.ErrStore) {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	if err != nil {
 		log.Printf("request %s failed: %v", request.RequestID, err)
 		writeJSON(w, http.StatusConflict, scheduleResponse{RequestID: request.RequestID, Status: "rejected", Reason: err.Error()})
@@ -450,9 +321,12 @@ func validate(request scheduleRequest) error {
 	return nil
 }
 
-func (s *server) commitScheduleChange(request scheduleRequest) (revision string, alreadyGenerated bool, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+type gitAdapter struct{ worktree, pushRemote string }
+
+func (s gitAdapter) Stage(request changeRequest, approver, pending string) (string, bool, error) {
+	if request.Station != maitri || request.Workload != "observation-aggregate" || request.Capability != "aggregation-schedule" || !allowedSchedule(request.Schedule) {
+		return "", false, errors.New("unsupported workload change")
+	}
 	repo, err := git.PlainOpen(s.worktree)
 	if err != nil {
 		return "", false, fmt.Errorf("open desired-state repository: %w", err)
@@ -478,13 +352,28 @@ func (s *server) commitScheduleChange(request scheduleRequest) (revision string,
 	if err != nil {
 		return "", false, fmt.Errorf("read allow-listed patch: %w", err)
 	}
+	hours := 6
+	if request.Schedule == twelveHourly {
+		hours = 12
+	}
+	message := fmt.Sprintf("maitri: set aggregation schedule to every %d hours\n\nRequest: %s\nApproved by: %s", hours, request.RequestID, approver)
 	desired := schedulePatch(request.Schedule)
 	if string(current) == desired {
 		head, err := repo.Head()
 		if err != nil {
 			return "", false, err
 		}
-		return head.Hash().String(), true, nil
+		// A previous attempt may have committed before the state save failed.
+		commit, err := repo.CommitObject(head.Hash())
+		if err != nil {
+			return "", false, err
+		}
+		retry := commit.Message == message && commit.Author.Email == "patch-service@dhruva.local"
+		return head.Hash().String(), !retry, nil
+	}
+
+	if pending != "" {
+		return "", false, errors.New("another revision is awaiting delivery")
 	}
 	if string(current) != schedulePatch(twelveHourly) && string(current) != schedulePatch(sixHourly) {
 		return "", false, errors.New("allow-listed patch has an unsupported schedule")
@@ -495,63 +384,65 @@ func (s *server) commitScheduleChange(request scheduleRequest) (revision string,
 	if _, err := worktree.Add(schedulePatchPath); err != nil {
 		return "", false, fmt.Errorf("stage allow-listed patch: %w", err)
 	}
-	hours := 6
-	if request.Schedule == twelveHourly {
-		hours = 12
-	}
-	hash, err := worktree.Commit(
-		fmt.Sprintf("maitri: set aggregation schedule to every %d hours\n\nRequest: %s\nApproved by: %s", hours, request.RequestID, request.ApprovedBy),
+	hash, err := worktree.Commit(message,
 		&git.CommitOptions{Author: &object.Signature{Name: "dhruva-patch-service", Email: "patch-service@dhruva.local", When: time.Now().UTC()}},
 	)
 	if err != nil {
 		return "", false, fmt.Errorf("commit desired-state revision: %w", err)
 	}
-	s.state.Pending = hash.String()
-	s.state.Attempts = 0
-	s.state.LastError = ""
-	if err := s.saveState(); err != nil {
-		return hash.String(), false, err
-	}
-	if s.state.LinkUp {
-		s.deliverLocked()
-	}
+
 	return hash.String(), false, nil
 }
 
-func (s *server) publish(repo *git.Repository) (string, error) {
+func (s gitAdapter) Publish(revision string) error {
+	repo, err := git.PlainOpen(s.worktree)
+	if err != nil {
+		return err
+	}
 	head, err := repo.Head()
 	if err != nil {
-		return "", fmt.Errorf("read desired-state revision: %w", err)
+		return err
+	}
+	if head.Hash().String() != revision {
+		return errors.New("revision changed before delivery")
 	}
 	if s.pushRemote == "" {
-		return head.Hash().String(), nil
+		return nil
 	}
 	if _, err := repo.Remote(s.pushRemote); err != nil {
-		return head.Hash().String(), fmt.Errorf("configured Git remote %q: %w", s.pushRemote, err)
+		return fmt.Errorf("configured Git remote %q: %w", s.pushRemote, err)
 	}
 	err = repo.Push(&git.PushOptions{
 		RemoteName: s.pushRemote,
 		RefSpecs:   []config.RefSpec{config.RefSpec(head.Name().String() + ":" + head.Name().String())},
 	})
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
-		return head.Hash().String(), fmt.Errorf("publish desired-state revision: %w", err)
+		return fmt.Errorf("publish desired-state revision: %w", err)
 	}
-	return head.Hash().String(), nil
+	return nil
 }
 
 func (s *server) loadState() error {
-	data, err := os.ReadFile(s.statePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return s.saveState()
-	}
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, &s.state)
+	core, err := engine.Open[changeRequest](fileStore{s.statePath}, gitAdapter{s.worktree, s.pushRemote})
+	s.core = core
+	return err
 }
 
-func (s *server) saveState() error {
-	data, err := json.MarshalIndent(s.state, "", "  ")
+type fileStore struct{ statePath string }
+
+func (s fileStore) Load() (engine.State[changeRecord], error) {
+	var wire gatewayState
+	data, err := os.ReadFile(s.statePath)
+	if errors.Is(err, os.ErrNotExist) {
+		err = s.Save(engine.State[changeRecord]{})
+	} else if err == nil {
+		err = json.Unmarshal(data, &wire)
+	}
+	return engine.MapState(wire, func(r requestRecord) changeRecord { return changeRecord{Change: r.changeRequest, Progress: r.Progress} }), err
+}
+
+func (s fileStore) Save(state engine.State[changeRecord]) error {
+	data, err := json.MarshalIndent(engine.MapState(state, external), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -565,38 +456,6 @@ func (s *server) saveState() error {
 	return os.Rename(temporary, s.statePath)
 }
 
-func (s *server) deliverLocked() {
-	if !s.state.LinkUp || s.state.Pending == "" {
-		return
-	}
-	s.state.Attempts++
-	repo, err := git.PlainOpen(s.worktree)
-	if err == nil {
-		var revision string
-		revision, err = s.publish(repo)
-		if err == nil && revision != s.state.Pending {
-			err = errors.New("revision changed during delivery")
-		}
-	}
-	if err != nil {
-		s.state.LastError = err.Error()
-	} else {
-		s.state.Delivered = s.state.Pending
-		for id, record := range s.state.Requests {
-			if record.Revision == s.state.Pending && record.Status == "awaiting-sync" {
-				record.Status = "delivered"
-				record.addAudit("delivered", "station-sync", "revision mirrored to the station Git cache", s.state.Pending)
-				s.state.Requests[id] = record
-			}
-		}
-		s.state.Pending = ""
-		s.state.LastError = ""
-	}
-	if err := s.saveState(); err != nil {
-		log.Printf("save gateway state: %v", err)
-	}
-}
-
 func (s *server) retryLoop(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -605,9 +464,10 @@ func (s *server) retryLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.mu.Lock()
-			s.deliverLocked()
-			s.mu.Unlock()
+
+			if err := s.core.Retry(); err != nil {
+				log.Printf("retry: %v", err)
+			}
 		}
 	}
 }
@@ -628,30 +488,21 @@ func (s *server) setLink(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected up boolean", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state.LinkUp != *input.Up {
-		s.state.LinkChangedAt = time.Now().UTC()
-	}
-	s.state.LinkUp = *input.Up
-	if err := s.saveState(); err != nil {
+
+	if err := s.core.SetLink(*input.Up); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if s.state.LinkUp {
-		s.deliverLocked()
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.state)
+	writeRequestJSON(w, http.StatusOK, engine.MapState(s.core.Snapshot(), external))
 }
 
 // getDashboard exposes only the read-only state needed by the browser. Approval
 // and link-control endpoints still require the server-side approval token.
 func (s *server) getDashboard(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	records := make([]requestRecord, 0, len(s.state.Requests))
-	for _, record := range s.state.Requests {
+
+	state := engine.MapState(s.core.Snapshot(), external)
+	records := make([]requestRecord, 0, len(state.Requests))
+	for _, record := range state.Requests {
 		records = append(records, record)
 	}
 	currentSchedule := ""
@@ -664,12 +515,12 @@ func (s *server) getDashboard(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeRequestJSON(w, http.StatusOK, map[string]any{
 		"workload":              map[string]string{"station": maitri, "kind": "CronJob", "name": "observation-aggregate", "desired_schedule": currentSchedule},
-		"link_up":               s.state.LinkUp,
-		"link_changed_at":       s.state.LinkChangedAt,
-		"pending_revision":      s.state.Pending,
-		"delivered_revision":    s.state.Delivered,
-		"delivery_attempts":     s.state.Attempts,
-		"last_error":            s.state.LastError,
+		"link_up":               state.LinkUp,
+		"link_changed_at":       state.LinkChangedAt,
+		"pending_revision":      state.Pending,
+		"delivered_revision":    state.Delivered,
+		"delivery_attempts":     state.Attempts,
+		"last_error":            state.LastError,
 		"requests":              records,
 		"demo_controls_enabled": s.demoControls,
 	})
@@ -701,10 +552,8 @@ func (s *server) getState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.state)
+
+	writeRequestJSON(w, http.StatusOK, engine.MapState(s.core.Snapshot(), external))
 }
 
 func schedulePatch(schedule string) string {
