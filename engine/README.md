@@ -30,3 +30,24 @@ go test -race ./...
 go vet ./...
 (cd ../deploy/k8s && go test -race ./... && go vet ./...)
 ```
+
+## Maitri service
+
+Build the whole package with `go build .` from `deploy/k8s`.
+[main.go](../deploy/k8s/main.go) handles HTTP, approval tokens, JSON storage
+and the retry timer. [git_adapter.go](../deploy/k8s/git_adapter.go) checks
+the demo role and capability, edits the schedule patch and publishes Git
+revisions.
+
+## Engine API
+
+- `Submit(change)` returns the record and a creation flag. Reusing an ID
+  with different input returns `ErrConflict`.
+- `Decide(id, "approve", Decision{ApprovedBy: actor})` stages the change.
+  Use `"reject"` with a reason to decline a pending request.
+- `SetLink(true)` attempts delivery. `Retry()` repeats a pending delivery
+  while the link is up.
+- `Decide(id, "outcome", decision)` records a station report. Supply the
+  revision, reporter and status (`confirmed` or `failed`). Include a reason
+  for failure. Delivery alone does not confirm station reconciliation.
+- `Snapshot()` returns a copy of the delivery state, requests and audit events.

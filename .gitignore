@@ -1,0 +1,5 @@
+# Local Go build outputs
+/deploy/k8s/cronjob-schedule-cli
+/deploy/k8s/gitcache/gitcache
+/simulate/simulate
+/simulate/simulator
